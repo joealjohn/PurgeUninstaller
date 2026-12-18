@@ -66,7 +66,12 @@ Store apps are the one exception: Windows deletes their data when they are remov
 
 ## Install
 
-There is no release yet. Build it from source (below) and run `target\release\purge.exe`. It is one file and needs no installer.
+From the [latest release](../../releases/latest), download either:
+
+- `Purge_<version>_x64.exe`: portable. Run it directly; nothing to install.
+- `Purge_<version>_x64.zip`: the same exe with the licence and this README.
+
+`SHA256SUMS.txt` has the checksums of both.
 
 Purge asks for administrator rights when it starts, because Program Files, ProgramData, machine-wide registry keys, services and restore points need them.
 
@@ -90,6 +95,30 @@ The workspace has two crates:
 - `crates/purge-app`: the egui window and its pages, styled with [Veyron](https://github.com/joealjohn/Veyron)'s theme.
 
 The app icon is drawn by `tools\make-icon.ps1`, which writes the files in `assets`.
+
+```powershell
+.\tools\package.ps1
+```
+
+`package.ps1` builds the release and writes the release assets to `dist`: `Purge_<version>_x64.exe`, `Purge_<version>_x64.zip` and `SHA256SUMS.txt`.
+
+## Releasing
+
+Releases are built and published by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)):
+
+1. Set the new version in `Cargo.toml` (`[workspace.package] version`). The exe's version information is taken from it.
+2. Add a `## [x.y.z] - YYYY-MM-DD` section at the top of [`CHANGELOG.md`](CHANGELOG.md). It becomes the release notes.
+3. Commit, then tag and push:
+
+   ```powershell
+   git tag -a vx.y.z -m "Purge x.y.z"
+   ```
+
+   ```powershell
+   git push origin main vx.y.z
+   ```
+
+The workflow checks that the tag, `Cargo.toml` and `CHANGELOG.md` agree, then runs the tests, builds the package and publishes the release.
 
 ## Acknowledgements
 
