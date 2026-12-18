@@ -170,13 +170,28 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// Purge's mark (logo concept C, "Eject") on the 256 grid: Veyron's 60° V
-/// turned over, above a bar, on the same dark tile. The left arm is light,
-/// the right arm and bar take the accent, as in Veyron's two-tone mark.
-pub const LOGO_CHEVRON: [[f32; 2]; 3] = [[68.0, 152.0], [128.0, 48.0], [188.0, 152.0]];
-pub const LOGO_BAR: [[f32; 2]; 2] = [[68.0, 204.0], [188.0, 204.0]];
-pub const LOGO_STROKE: f32 = 32.0;
+/// Purge's mark (logo concept A, "Full stop") on the 256 grid: a P followed
+/// by a full stop — the program is gone, nothing comes after it. The P is
+/// light and the dot takes the accent, as Veyron's mark splits its two arms.
+/// Drawn from the concept's 256-unit geometry, scaled into the dark tile.
 pub const LOGO_TILE: Color32 = Color32::from_rgb(0x16, 0x1a, 0x21);
+/// How much of the tile the mark spans, around the tile's centre.
+pub const LOGO_SCALE: f32 = 0.74;
+const LOGO_STROKE_RAW: f32 = 32.0;
+pub const LOGO_STROKE: f32 = LOGO_STROKE_RAW * LOGO_SCALE;
+
+/// A point of the concept geometry, placed in the tile (both on the 256 grid).
+pub fn logo_pt(p: [f32; 2]) -> [f32; 2] {
+    [128.0 + (p[0] - 129.0) * LOGO_SCALE, 128.0 + (p[1] - 128.0) * LOGO_SCALE]
+}
+/// Stem bottom, stem top, bowl's right-hand centre, bowl bottom.
+pub const LOGO_STEM: [[f32; 2]; 2] = [[78.0, 204.0], [78.0, 52.0]];
+pub const LOGO_BOWL_TOP: [[f32; 2]; 2] = [[78.0, 52.0], [128.0, 52.0]];
+pub const LOGO_BOWL_BOTTOM: [[f32; 2]; 2] = [[78.0, 140.0], [128.0, 140.0]];
+pub const LOGO_BOWL_CENTER: [f32; 2] = [128.0, 96.0];
+pub const LOGO_BOWL_R: f32 = 44.0;
+pub const LOGO_DOT: [f32; 2] = [176.0, 196.0];
+pub const LOGO_DOT_R: f32 = 20.0;
 
 /// The mark as straight RGBA pixels, anti-aliased from distance fields, for
 /// the window and taskbar icon.
@@ -187,18 +202,26 @@ pub fn logo_rgba(size: u32) -> Vec<u8> {
         let t = ((apx * abx + apy * aby) / (abx * abx + aby * aby)).clamp(0.0, 1.0);
         ((apx - abx * t).powi(2) + (apy - aby * t).powi(2)).sqrt()
     };
-    let [a, b, c] = LOGO_CHEVRON;
+    let (stem, top, bottom) = (LOGO_STEM.map(logo_pt), LOGO_BOWL_TOP.map(logo_pt), LOGO_BOWL_BOTTOM.map(logo_pt));
+    let (c, r) = (logo_pt(LOGO_BOWL_CENTER), LOGO_BOWL_R * LOGO_SCALE);
+    let (dot, dot_r) = (logo_pt(LOGO_DOT), LOGO_DOT_R * LOGO_SCALE);
     let mut out = Vec::with_capacity((size * size * 4) as usize);
     for y in 0..size {
         for x in 0..size {
             let p = [(x as f32 + 0.5) * s, (y as f32 + 0.5) * s];
             let (qx, qy) = ((p[0] - 128.0).abs() - 56.0, (p[1] - 128.0).abs() - 56.0);
             let tile_d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - 56.0;
+            // The bowl's right half: distance to the arc where it exists, else to its ends.
+            let arc = if p[0] >= c[0] {
+                (((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt() - r).abs()
+            } else {
+                f32::INFINITY
+            };
+            let p_d = seg(p, stem[0], stem[1]).min(seg(p, top[0], top[1])).min(seg(p, bottom[0], bottom[1])).min(arc) - LOGO_STROKE / 2.0;
+            let dot_d = ((p[0] - dot[0]).powi(2) + (p[1] - dot[1]).powi(2)).sqrt() - dot_r;
             let cover = |d: f32| (0.5 - d / s).clamp(0.0, 1.0);
-            let left = cover(seg(p, a, b) - LOGO_STROKE / 2.0);
-            let right = cover((seg(p, b, c).min(seg(p, LOGO_BAR[0], LOGO_BAR[1]))) - LOGO_STROKE / 2.0);
             let mut px = [LOGO_TILE.r() as f32, LOGO_TILE.g() as f32, LOGO_TILE.b() as f32];
-            for (k, col) in [(left, INK), (right, ACCENT)] {
+            for (k, col) in [(cover(p_d), INK), (cover(dot_d), ACCENT)] {
                 for (ch, v) in px.iter_mut().zip([col.r(), col.g(), col.b()]) {
                     *ch += (v as f32 - *ch) * k;
                 }

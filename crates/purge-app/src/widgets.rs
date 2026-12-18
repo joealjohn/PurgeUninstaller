@@ -99,11 +99,19 @@ pub fn logo(p: &Painter, r: Rect) {
     let tile = Rect::from_min_max(at([16.0, 16.0]), at([240.0, 240.0]));
     p.rect_filled(tile, egui::CornerRadius::same((56.0 * k).round() as u8), theme::LOGO_TILE);
     let w = theme::LOGO_STROKE * k;
-    let [a, b, c] = theme::LOGO_CHEVRON.map(at);
-    let [d, e] = theme::LOGO_BAR.map(at);
-    for (from, to, color) in [(a, b, theme::INK), (b, c, theme::ACCENT), (d, e, theme::ACCENT)] {
-        p.line_segment([from, to], Stroke::new(w, color));
-        p.circle_filled(from, w / 2.0, color);
-        p.circle_filled(to, w / 2.0, color);
+    let place = |q: [f32; 2]| at(theme::logo_pt(q));
+    // The P as one rounded stroke: stem up, across, round the bowl, back to the stem.
+    let center = place(theme::LOGO_BOWL_CENTER);
+    let radius = theme::LOGO_BOWL_R * theme::LOGO_SCALE * k;
+    let mut pts = vec![place(theme::LOGO_STEM[0]), place(theme::LOGO_STEM[1]), place(theme::LOGO_BOWL_TOP[1])];
+    for i in 1..=16 {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 16.0;
+        pts.push(center + vec2(a.cos(), a.sin()) * radius);
     }
+    pts.push(place(theme::LOGO_BOWL_BOTTOM[0]));
+    p.add(Shape::line(pts.clone(), Stroke::new(w, theme::INK)));
+    for q in [pts[0], pts[1], *pts.last().unwrap_or(&pts[0])] {
+        p.circle_filled(q, w / 2.0, theme::INK);
+    }
+    p.circle_filled(place(theme::LOGO_DOT), theme::LOGO_DOT_R * theme::LOGO_SCALE * k, theme::ACCENT);
 }
