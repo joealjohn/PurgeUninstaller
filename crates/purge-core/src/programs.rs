@@ -172,7 +172,8 @@ fn read(k: &reg::Key, key: &str, hive: Hive, written: FILETIME, apps: &HashMap<S
             let l = l.to_lowercase();
             l.contains(r"\steamapps\common\") || l.contains(r"\epic games\") || l.contains(r"\gog galaxy\games\") || l.contains(r"\xboxgames\")
         });
-    let kind = if k.dword("SystemComponent") == Some(1) {
+    let steam_tool = key.strip_prefix("Steam App ").is_some_and(crate::games::is_steam_tool);
+    let kind = if k.dword("SystemComponent") == Some(1) || steam_tool {
         Kind::System
     } else if game {
         Kind::Game

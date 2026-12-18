@@ -111,7 +111,7 @@ impl App {
                     };
                     body(ui, &text);
                     ui.add_space(20.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if accent_button(ui, "Uninstall", busy).clicked() {
                             then = Then::Uninstall(p.id.clone());
                         }
@@ -141,7 +141,7 @@ impl App {
                         ui.add_space(6.0);
                         body(ui, "Force remove closes it and moves everything it has into quarantine, where you can restore it from History.");
                         ui.add_space(20.0);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if accent_button(ui, "Force remove", busy).clicked() {
                                 then = Then::Force(program.id.clone());
                             }
@@ -159,7 +159,7 @@ impl App {
                     item_list(ui, items, checked, 300.0);
                     ui.add_space(16.0);
                     let pick = chosen(items, checked);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = format!("Move {} to quarantine", pick.len());
                         if accent_button(ui, &label, busy && !pick.is_empty()).clicked() {
                             then = Then::Quarantine(format!("Leftovers of {}", program.name), pick);
@@ -193,7 +193,7 @@ impl App {
                     }
                     ui.add_space(16.0);
                     let pick = chosen(items, checked);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if accent_button(ui, &format!("Force remove ({})", pick.len()), busy && !pick.is_empty()).clicked() {
                             then = Then::RunForce(Box::new(program.clone()), pick, *restore_point);
                         }
@@ -216,7 +216,7 @@ impl App {
                         ui.add_space(2.0);
                     }
                     ui.add_space(18.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if accent_button(ui, "OK", true).clicked() {
                             then = Then::Close;
                         }
@@ -261,7 +261,7 @@ impl App {
                     }
                     let ok = !needs_tick || *understood;
                     ui.add_space(20.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if accent_button(ui, "Remove", busy && ok).clicked() && ok {
                             then = Then::RemoveStore(p.id.clone());
                         }
@@ -279,7 +279,7 @@ impl App {
                     title(ui, t);
                     body(ui, b);
                     ui.add_space(20.0);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if accent_button(ui, "Delete permanently", busy).clicked() {
                             then = Then::Empty(which.clone());
                         }

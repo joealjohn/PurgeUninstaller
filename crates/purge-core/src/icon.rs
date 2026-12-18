@@ -129,7 +129,7 @@ unsafe fn read_bitmaps(color: HBITMAP, mask: HBITMAP) -> Option<IconImage> {
 pub fn decode(path: &str, size: u32) -> Option<IconImage> {
     use windows::Win32::Foundation::GENERIC_READ;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
         WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -138,12 +138,18 @@ pub fn decode(path: &str, size: u32) -> Option<IconImage> {
         let w = wide(path);
         let decoder = factory.CreateDecoderFromFilename(PCWSTR(w.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
         let frame = decoder.GetFrame(0).ok()?;
-        let conv = factory.CreateFormatConverter().ok()?;
-        conv.Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        // Scale first, then ask for plain BGRA (the layout every WIC codec
+        // converts to) and swap to RGBA here: a scaler may hand back its own
+        // layout whatever the converter before it produced.
         let scaler = factory.CreateBitmapScaler().ok()?;
-        scaler.Initialize(&conv, size, size, WICBitmapInterpolationModeFant).ok()?;
+        scaler.Initialize(&frame, size, size, WICBitmapInterpolationModeFant).ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(&scaler, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
         let mut rgba = vec![0u8; (size * size * 4) as usize];
-        scaler.CopyPixels(std::ptr::null(), size * 4, &mut rgba).ok()?;
+        conv.CopyPixels(std::ptr::null(), size * 4, &mut rgba).ok()?;
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+        }
         Some(IconImage { width: size, height: size, rgba })
     }
 }

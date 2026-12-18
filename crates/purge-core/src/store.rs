@@ -28,10 +28,17 @@ pub fn list() -> Vec<Program> {
             continue;
         }
         let v = id.Version().ok();
-        let location = p.InstalledPath().ok().map(|s| s.to_string_lossy()).filter(|s| !s.is_empty());
+        let mut location = p.InstalledPath().ok().map(|s| s.to_string_lossy()).filter(|s| !s.is_empty());
+        // Games from the Xbox app and PC Game Pass ship a MicrosoftGame.config;
+        // their WindowsApps folder is a junction to the real one (C:\XboxGames\…).
+        let game = location.as_deref().is_some_and(|l| Path::new(l).join("MicrosoftGame.config").is_file());
+        if game && let Some(real) = location.as_deref().and_then(|l| std::fs::canonicalize(l).ok()) {
+            let real = real.to_string_lossy();
+            location = Some(real.strip_prefix(r"\\?\").unwrap_or(&real).to_owned());
+        }
         let builtin = matches!(p.SignatureKind(), Ok(PackageSignatureKind::System));
         let installed = p.InstalledDate().ok().filter(|d| d.universal_time > 0).map(|d| crate::programs::civil(d.universal_time / 10_000_000 / 86_400 - 134_774));
-        let logo = p.Logo().ok().and_then(|u| u.AbsoluteUri().ok()).and_then(|u| logo_file(&u.to_string_lossy()));
+        let logo = location.as_deref().and_then(app_list_logo).or_else(|| p.Logo().ok().and_then(|u| u.AbsoluteUri().ok()).and_then(|u| logo_file(&u.to_string_lossy())));
         out.push(Program {
             id: format!("Store\\{full}"),
             key: full,
@@ -46,7 +53,7 @@ pub fn list() -> Vec<Program> {
             quiet_uninstall: None,
             icon: logo.map(|l| (l, 0)),
             installer: Installer::Store,
-            kind: Kind::Store,
+            kind: if game { Kind::Game } else { Kind::Store },
             extra_files: Vec::new(),
             builtin,
         });
@@ -73,35 +80,54 @@ fn logo_file(uri: &str) -> Option<String> {
         path.push(b[i] as char);
         i += 1;
     }
-    let path = path.replace('/', "\\");
-    if Path::new(&path).is_file() {
-        return Some(path);
-    }
-    let p = Path::new(&path);
+    best_variant(&path.replace('/', "\\"))
+}
+
+/// The file for an asset a manifest names: the name itself, or the closest of
+/// the variants packages ship in its place (`Logo.targetsize-48.png`,
+/// `Logo.scale-200.png`). Dark-theme list icons (`altform-unplated`) win.
+fn best_variant(path: &str) -> Option<String> {
+    let p = Path::new(path);
     let (dir, stem, ext) = (p.parent()?, p.file_stem()?.to_string_lossy().to_lowercase(), p.extension()?.to_string_lossy().to_lowercase());
     let mut best: Option<(i32, String)> = None;
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let f = e.file_name().to_string_lossy().to_lowercase();
-        if !(f.starts_with(&format!("{stem}.")) && f.ends_with(&format!(".{ext}"))) {
+        if !(f == format!("{stem}.{ext}") || f.starts_with(&format!("{stem}.")) && f.ends_with(&format!(".{ext}"))) {
             continue;
         }
-        // Prefer 100–200 % scale; avoid contrast variants.
-        let score = if f.contains("contrast") {
-            0
-        } else if f.contains("scale-200") {
-            5
-        } else if f.contains("scale-150") {
-            4
-        } else if f.contains("scale-100") {
-            3
-        } else {
-            1
+        if f.contains("contrast") || f.contains("lightunplated") {
+            continue;
+        }
+        let mut score = match () {
+            _ if f.contains("targetsize-48") => 40,
+            _ if f.contains("targetsize-64") => 38,
+            _ if f.contains("targetsize-32") => 36,
+            _ if f.contains("targetsize-96") => 34,
+            _ if f.contains("targetsize-256") => 30,
+            _ if f.contains("targetsize") => 20,
+            _ if f.contains("scale-200") => 15,
+            _ if f.contains("scale-150") => 14,
+            _ if f.contains("scale-400") => 13,
+            _ if f.contains("scale-100") => 12,
+            _ => 10,
         };
+        if f.contains("altform-unplated") {
+            score += 1;
+        }
         if best.as_ref().is_none_or(|(s, _)| score > *s) {
             best = Some((score, e.path().to_string_lossy().into_owned()));
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// The icon Windows shows for the app in Start and Settings: the first
+/// `Square44x44Logo` its manifest names (the Store logo is often a placeholder).
+fn app_list_logo(install: &str) -> Option<String> {
+    let text = std::fs::read_to_string(Path::new(install).join("AppxManifest.xml")).ok()?;
+    let at = text.find("Square44x44Logo=\"")? + "Square44x44Logo=\"".len();
+    let rel = &text[at..at + text[at..].find('"')?];
+    best_variant(&Path::new(install).join(rel.replace('/', "\\")).to_string_lossy())
 }
 
 /// Removes an app for this user, or for every user and from the image new
@@ -143,4 +169,35 @@ pub fn wsl_distros(family: &str) -> Vec<String> {
             (pkg == family || base.contains(&format!(r"\packages\{family}\"))).then(|| k.string("DistributionName").unwrap_or(id))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    /// Store logos decode with red and blue the right way round: the
+    /// Narrator extensions ship Windows' blue placeholder box.
+    #[test]
+    #[ignore = "reads this PC's installed packages"]
+    fn logos_decode_in_true_colour() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let apps = super::list();
+        let mut checked = 0;
+        for p in apps.iter().filter(|p| p.name.starts_with("Narrator Extension")) {
+            let (file, _) = p.icon.clone().expect("logo file");
+            let img = crate::icon::extract(&file, 0, 32).expect("decodes");
+            let (mut r, mut b) = (0u64, 0u64);
+            for px in img.rgba.chunks_exact(4).filter(|px| px[3] > 200) {
+                r += px[0] as u64;
+                b += px[2] as u64;
+            }
+            println!("{}: {file} red {r} blue {b}", p.name);
+            assert!(b > r, "{} decodes orange: red and blue swapped", p.name);
+            checked += 1;
+        }
+        for p in apps.iter().take(95) {
+            println!("{} -> {:?}", p.name, p.icon.as_ref().map(|i| i.0.rsplit('\\').next().unwrap_or_default().to_owned()));
+        }
+        assert!(checked > 0);
+    }
 }

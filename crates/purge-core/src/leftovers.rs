@@ -121,7 +121,16 @@ const GENERIC_CHILD: &[&str] = &[
 
 /// Top-level folder and key names (normalised) that belong to Windows, to
 /// drivers, to every program, or to tools that keep no Uninstall entry.
+/// (installed token, data folder names it also uses).
+const ALIASES: &[(&str, &[&str])] = &[
+    ("minecraft", &["mojang", "minecraftbedrock", "minecraftlauncher"]),
+    ("grammarly", &["superhuman", "superhumanplatform", "iterablegrammarlyweb"]),
+    ("omen", &["hpomenservices", "ogh", "omencommandcenter"]),
+    ("cloudflare", &["comcloudflare", "cloudflarewarp"]),
+];
+
 const PROTECTED: &[&str] = &[
+    "voiceaccess", "toastnotificationmanagercompat", "common", "productdata",
     "microsoft", "windows", "windowsapps", "packages", "temp", "tmp", "commonfiles", "internetexplorer", "windowsdefender", "windowsmail",
     "windowsmediaplayer", "windowsnt", "windowsphotoviewer", "windowsportabledevices", "windowssecurity", "windowssidebar", "windowspowershell",
     "modifiablewindowsapps", "referenceassemblies", "msbuild", "dotnet", "packagecache", "ssh", "usoshared", "usoprivate", "programs",
@@ -293,6 +302,18 @@ impl Owners {
             {
                 add_path(&d);
             }
+            // Something set to start with Windows is in use, registered or not:
+            // its name and its program's name are taken.
+            if item.exists {
+                tokens(&item.name, &mut names);
+                if let Some(p) = item.path.as_deref() {
+                    tokens(&stem(p), &mut names);
+                    leads.insert(norm(&stem(p)));
+                }
+                if let Some(pb) = &item.publisher {
+                    tokens(pb, &mut names);
+                }
+            }
         }
         for lnk in shell::start_menus().iter().chain(shell::desktops().iter()).flat_map(|d| shell::shortcuts_in(d)) {
             if let Some((t, _)) = shell::resolve_shortcut(&lnk)
@@ -304,6 +325,14 @@ impl Owners {
         }
         for a in games::steam_apps() {
             add_path(&a.dir.to_string_lossy());
+        }
+        // Data folders some programs keep under another name.
+        for (owner, data) in ALIASES {
+            if names.contains(*owner) || products.contains(*owner) {
+                for d in *data {
+                    names.insert((*d).to_owned());
+                }
+            }
         }
         paths.sort();
         paths.dedup();
@@ -339,6 +368,18 @@ impl Owners {
     }
 
     pub fn owns_name(&self, name: &str) -> bool {
+        // Reverse-domain names (`com.grammarly.web-client`): any distinctive part.
+        let parts: Vec<&str> = name.split(['.', '-', '_', ' ']).collect();
+        if parts.len() > 1
+            && name.contains('.')
+            && parts.iter().any(|p| p.len() >= 5 && !STOP.contains(&p.to_lowercase().as_str()) && self.owns_one(p))
+        {
+            return true;
+        }
+        self.owns_one(name)
+    }
+
+    fn owns_one(&self, name: &str) -> bool {
         let f = norm(name);
         if f.len() < 3 {
             return true;
@@ -346,7 +387,9 @@ impl Owners {
         if self.names.contains(&f) {
             return true;
         }
-        self.leads.iter().any(|l| f.starts_with(l.as_str()))
+        // A lead names a program (`superhumanwebui`): its folder may carry
+        // the whole name or just the start of it (`Superhuman`).
+        self.leads.iter().any(|l| f.starts_with(l.as_str()) || (f.len() >= 6 && l.starts_with(&f)))
             || self.names.iter().any(|t| t.len() >= 5 && (f.starts_with(t.as_str()) || (f.len() >= 4 && t.starts_with(&f))))
     }
 }
@@ -417,6 +460,36 @@ fn recently_changed(p: &Path, days: u64) -> bool {
     std::fs::metadata(p)
         .and_then(|m| m.modified())
         .is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < Duration::from_secs(days * 86_400))
+}
+
+/// Something wrote a file in here (a few levels deep) within the last day:
+/// a running program or service is using it, so it is not left over.
+fn in_use(p: &Path) -> bool {
+    let day = Duration::from_secs(86_400);
+    let fresh = |m: &std::fs::Metadata| m.modified().is_ok_and(|t| SystemTime::now().duration_since(t).unwrap_or_default() < day);
+    let mut stack = vec![(p.to_path_buf(), 0)];
+    let mut seen = 0;
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            seen += 1;
+            if seen > 4000 {
+                return false;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < 3 {
+                    stack.push((e.path(), depth + 1));
+                }
+            } else if e.metadata().is_ok_and(|m| fresh(&m)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn folder_item(path: &Path, label: String, rating: Rating, reason: &str) -> Leftover {
@@ -498,6 +571,9 @@ fn folders(owners: &Owners, out: &mut Vec<Leftover>) {
                         if owners.owns_path(&cpath.to_string_lossy()) || owners.owns_name(&child) {
                             continue;
                         }
+                        if in_use(&cpath) {
+                            continue;
+                        }
                         let (any, code) = contents(&cpath);
                         let (rating, reason) = if !any {
                             (Rating::Safe, "Empty folder")
@@ -509,6 +585,9 @@ fn folders(owners: &Owners, out: &mut Vec<Leftover>) {
                         out.push(folder_item(&cpath, format!(r"{root_name}\{name}\{child}"), rating, reason));
                     }
                 }
+                continue;
+            }
+            if in_use(&path) {
                 continue;
             }
             let (any, code) = contents(&path);
@@ -1002,6 +1081,24 @@ fn scan_for_named() {
         println!("== {} ({} items, {:?})", p.name, items.len(), t.elapsed());
         for l in &items {
             println!("  {:?}\t{:?}\t{}\t{}{}\t{}", l.rating, l.what, l.size, l.path, l.value.as_deref().map(|v| format!(" [{v}]")).unwrap_or_default(), l.reason);
+        }
+    }
+}
+
+#[cfg(test)]
+mod owners_here {
+    /// Which of the names in PURGE_NAMES the owners index of this PC claims.
+    #[test]
+    #[ignore = "reads this PC"]
+    fn owners_here() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        }
+        let mut programs = crate::programs::list();
+        programs.extend(crate::store::list());
+        let o = super::Owners::build(&programs, None);
+        for n in std::env::var("PURGE_NAMES").unwrap_or_default().split(',') {
+            println!("{n}: name {} product {}", o.owns_name(n), o.is_product(n));
         }
     }
 }

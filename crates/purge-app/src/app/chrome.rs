@@ -224,8 +224,8 @@ impl App {
             ("—".to_owned(), String::new(), "Not scanned yet: open Leftovers".to_owned())
         };
         let cells = [
-            ("Installed", theme::CPU, t_big, t_unit, format!("{} programs", desktop.len()), String::new()),
-            ("Games", theme::GPU, g_big, g_unit, format!("{} games", games.len()), String::new()),
+            ("Installed", theme::CPU, t_big, t_unit, crate::widgets::count(desktop.len(), "programs"), String::new()),
+            ("Games", theme::GPU, g_big, g_unit, crate::widgets::count(games.len(), "games"), String::new()),
             ("Leftovers", theme::IO, l_big, l_unit, l_sub, String::new()),
             (
                 "Disk",

@@ -142,3 +142,8 @@ pub fn truncate(p: &Painter, text: &str, size: f32, color: Color32, width: f32) 
     job.wrap = eframe::egui::text::TextWrapping::truncate_at_width(width.max(10.0));
     p.layout_job(job)
 }
+
+/// "1 game", "3 games".
+pub fn count(n: usize, noun: &str) -> String {
+    if n == 1 { format!("1 {}", noun.strip_suffix('s').unwrap_or(noun)) } else { format!("{n} {noun}") }
+}

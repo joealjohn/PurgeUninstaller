@@ -206,6 +206,9 @@ fn unhex(s: &str) -> Vec<u8> {
 
 fn io_text(e: &std::io::Error) -> String {
     match e.raw_os_error() {
+        // Access denied while moving a file or folder: as administrator, or
+        // inside the user's own profile, that is a program holding it open.
+        Some(5) if crate::system::is_elevated() => "In use by a running program; close it and try again".into(),
         Some(c) => reg::win_text(c as u32),
         None => e.to_string(),
     }
@@ -225,6 +228,9 @@ fn move_in(src: &str, dir: &Path, id: &str, n: usize) -> Result<PathBuf, String>
             std::fs::create_dir_all(other.parent().unwrap_or(Path::new(drive))).map_err(|e| io_text(&e))?;
             std::fs::rename(src, &other).map_err(|e| io_text(&e))?;
             Ok(other)
+        }
+        Err(e) if e.raw_os_error() == Some(5) && crate::shell::env("USERPROFILE").is_some_and(|u| crate::system::inside(src, &u)) => {
+            Err("In use by a running program; close it and try again".into())
         }
         Err(e) => Err(io_text(&e)),
     }

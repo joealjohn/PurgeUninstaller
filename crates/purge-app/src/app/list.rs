@@ -133,7 +133,7 @@ impl App {
             super::Tab::Store => "apps",
             _ => "programs",
         };
-        p.text(pos2(hr.left() + PAD, hr.top() + 20.0), Align2::LEFT_CENTER, format!("{count} {noun}"), theme::strong(16.0), theme::INK);
+        p.text(pos2(hr.left() + PAD, hr.top() + 20.0), Align2::LEFT_CENTER, crate::widgets::count(count, noun), theme::strong(16.0), theme::INK);
         let nr = Rect::from_min_max(pos2(hr.left() + 8.0, hr.top() + 30.0), pos2(hr.left() + 90.0, hr.bottom() - 4.0));
         let resp = ui.interact(nr, egui::Id::unique("col-name"), Sense::click());
         let on = self.sort == SortCol::Name;
@@ -225,7 +225,7 @@ impl App {
             p.galley(pos2(left + 32.0 + nw + 10.0, r.center().y - pubg.size().y / 2.0 + 1.0), pubg, theme::INK3);
         }
         if resp.double_clicked() && self.busy.is_none() {
-            self.dialog = Some(if prog.kind == purge_core::programs::Kind::Store { super::Dialog::store(&prog) } else { super::Dialog::Confirm(prog.id.clone()) });
+            self.dialog = Some(if prog.hive == purge_core::programs::Hive::Store { super::Dialog::store(&prog) } else { super::Dialog::Confirm(prog.id.clone()) });
         }
         resp.clicked() || resp.secondary_clicked()
     }

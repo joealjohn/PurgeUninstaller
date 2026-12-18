@@ -168,12 +168,18 @@ pub fn epic_games() -> Vec<Program> {
     out
 }
 
+/// Steam packages that are not games: Steam installs and updates them for
+/// games that need them (228980 is Steamworks Common Redistributables).
+pub fn is_steam_tool(id: &str) -> bool {
+    matches!(id, "228980")
+}
+
 /// Steam games with no Uninstall entry of their own (Steam normally writes
 /// one; a library on another PC's drive may not have it).
 pub fn steam_extra(known_keys: &std::collections::HashSet<String>) -> Vec<Program> {
     steam_apps()
         .into_iter()
-        .filter(|a| !known_keys.contains(&format!("steam app {}", a.id)) && a.dir.is_dir())
+        .filter(|a| !known_keys.contains(&format!("steam app {}", a.id)) && a.dir.is_dir() && !is_steam_tool(&a.id))
         .map(|a| Program {
             id: format!("Steam\\{}", a.id),
             key: format!("Steam App {}", a.id),

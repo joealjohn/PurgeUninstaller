@@ -132,6 +132,9 @@ pub struct App {
     programs: Vec<Program>,
     loading: bool,
     store_loaded: bool,
+    /// The Store list has arrived (a leftover scan waits for it).
+    store_ready: bool,
+    scan_waiting: bool,
     icons: HashMap<String, IconState>,
     disk: Option<(u64, u64)>,
     /// Purge's own icon, for the title bar.
@@ -185,6 +188,8 @@ impl App {
             programs: Vec::new(),
             loading: true,
             store_loaded: false,
+            store_ready: false,
+            scan_waiting: false,
             icons: HashMap::new(),
             disk: purge_core::disk::system_drive(),
             logo: ctx.load_texture("purge-logo", ColorImage::from_rgba_unmultiplied([64, 64], crate::theme::ICON_64), TextureOptions::LINEAR),
@@ -256,9 +261,10 @@ impl App {
         self.spawn(|| Some(Msg::History(quarantine::history())));
     }
 
-    /// Installed programs (not Store apps), as the leftover scans compare against.
+    /// Everything installed, Store apps included: what the leftover scans
+    /// compare against (a Store app's data folder is not a leftover).
     fn installed(&self) -> Vec<Program> {
-        self.programs.iter().filter(|p| p.kind != Kind::Store).cloned().collect()
+        self.programs.clone()
     }
 
     fn start_scan(&mut self) {
@@ -266,6 +272,16 @@ impl App {
             return;
         }
         self.scanning = true;
+        // Compare against the full list only: wait for programs and Store apps.
+        if self.loading || !self.store_ready {
+            self.scan_waiting = true;
+            return;
+        }
+        self.run_scan();
+    }
+
+    fn run_scan(&mut self) {
+        self.scan_waiting = false;
         let programs = self.installed();
         let registry = self.settings.scan_registry;
         self.spawn(move || Some(Msg::Scan(leftovers::scan_all(&programs, registry))));
@@ -326,7 +342,7 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Programs(list) => {
-                    let store: Vec<Program> = self.programs.drain(..).filter(|p| p.kind == Kind::Store).collect();
+                    let store: Vec<Program> = self.programs.drain(..).filter(|p| p.hive == Hive::Store).collect();
                     self.programs = list;
                     self.programs.extend(store);
                     self.loading = false;
@@ -338,8 +354,9 @@ impl App {
                     self.disk = purge_core::disk::system_drive();
                 }
                 Msg::Store(list) => {
-                    self.programs.retain(|p| p.kind != Kind::Store);
+                    self.programs.retain(|p| p.hive != Hive::Store);
                     self.programs.extend(list);
+                    self.store_ready = true;
                     self.drop_stale_selection();
                 }
                 Msg::Size(id, size) => {
@@ -405,7 +422,11 @@ impl App {
                 }
                 Msg::Done { title, report, note } => {
                     self.busy = None;
-                    let mut lines = vec![format!("{} items moved to quarantine, {}.", report.done, crate::widgets::fmt_bytes(report.bytes))];
+                    let mut lines = vec![match (report.done, report.bytes) {
+                        (0, _) => "Nothing could be moved to quarantine.".to_owned(),
+                        (n, 0) => format!("{} moved to quarantine.", crate::widgets::count(n, "items")),
+                        (n, b) => format!("{} moved to quarantine, {}.", crate::widgets::count(n, "items"), crate::widgets::fmt_bytes(b)),
+                    }];
                     if report.done > 0 {
                         lines.push("Undo it any time from History.".into());
                     }
@@ -501,7 +522,7 @@ impl App {
     /// starts), then scans for what it left behind.
     fn start_uninstall(&mut self, id: &str) {
         let Some(p) = self.programs.iter().find(|p| p.id == id).cloned() else { return };
-        if p.kind == Kind::Store {
+        if p.hive == Hive::Store {
             self.dialog = Some(Dialog::store(&p));
             return;
         }
@@ -533,7 +554,7 @@ impl App {
     /// Plans Force remove (what it would take and the warnings) on a worker.
     fn start_force(&mut self, id: &str) {
         let Some(p) = self.programs.iter().find(|p| p.id == id).cloned() else { return };
-        if p.kind == Kind::Store {
+        if p.hive == Hive::Store {
             self.dialog = Some(Dialog::store(&p));
             return;
         }
@@ -714,6 +735,9 @@ impl eframe::App for App {
         // Store apps load once the desktop programs are in, not at start.
         if !self.store_loaded && !self.loading {
             self.load_store();
+        }
+        if self.scan_waiting && !self.loading && self.store_ready {
+            self.run_scan();
         }
         if self.tab == Tab::Startup && self.startup.is_empty() && !self.startup_loading {
             self.load_startup();

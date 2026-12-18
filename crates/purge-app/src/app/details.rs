@@ -60,7 +60,7 @@ impl App {
         field(ui, "Folder", prog.location.as_deref().unwrap_or("Not registered"), prog.location.is_some());
         field(ui, "Size", &fmt_bytes(prog.size), false);
         field(ui, "Installed", &fmt_date(prog.installed), false);
-        if prog.kind == Kind::Store {
+        if prog.hive == purge_core::programs::Hive::Store {
             field(ui, "Package", &prog.key, true);
         } else if prog.reg_path().is_some() {
             field(ui, "Registry", &format!("{} · {}", prog.hive.label(), prog.key), false);
@@ -93,7 +93,7 @@ impl App {
         let row = Rect::from_min_max(pos2(ui.max_rect().left(), bottom - 34.0), pos2(ui.max_rect().right(), bottom));
         let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::right_to_left(egui::Align::Center)));
         let free = self.busy.is_none();
-        if prog.kind == Kind::Store {
+        if prog.hive == purge_core::programs::Hive::Store {
             if accent_button(&mut bui, "Remove", free).clicked() {
                 self.dialog = Some(Dialog::store(&prog));
             }
