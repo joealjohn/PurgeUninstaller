@@ -2,15 +2,22 @@
 
 mod chrome;
 mod details;
+mod dialogs;
 mod list;
+mod pages;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use purge_core::icon::IconImage;
-use purge_core::programs::{self, Kind, Program};
+use purge_core::leftovers::{self, Leftover, Rating};
+use purge_core::programs::{self, Hive, Installer, Kind, Program};
+use purge_core::quarantine::{self, Action, Entry, Report};
+use purge_core::startup::{self, StartupItem};
 use purge_core::uninstall::{self, Outcome};
+
+use crate::settings::Settings;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -28,14 +35,18 @@ pub enum Group {
     Programs,
     Games,
     System,
+    Store,
+    BuiltIn,
 }
 
 impl Group {
-    fn of(k: Kind) -> Group {
-        match k {
+    fn of(p: &Program) -> Group {
+        match p.kind {
             Kind::Program => Group::Programs,
             Kind::Game => Group::Games,
             Kind::System => Group::System,
+            Kind::Store if p.builtin => Group::BuiltIn,
+            Kind::Store => Group::Store,
         }
     }
 }
@@ -54,17 +65,55 @@ pub enum Row {
     Item(usize),
 }
 
+/// Results coming back from worker threads.
 enum Msg {
     Programs(Vec<Program>),
+    Store(Vec<Program>),
     Size(String, u64),
     Icon(String, Option<IconImage>),
-    Uninstalled(String, Outcome),
+    /// An uninstaller finished: was the program still there, and what it left.
+    Uninstalled { program: Program, outcome: Outcome, still: bool, items: Vec<Leftover> },
+    /// What Force remove would take, and what to warn about.
+    ForcePlan { program: Program, items: Vec<Leftover>, warnings: Vec<String> },
+    /// The whole-PC compare scan.
+    Scan(Vec<Leftover>),
+    /// A quarantine operation finished.
+    Done { title: String, report: Report, note: Option<String> },
+    Restored { title: String, report: Report },
+    StoreRemoved { name: String, result: Result<(), String> },
+    History(Vec<Entry>),
+    Startup(Vec<StartupItem>),
+    /// Quarantine was emptied: say so and show History again.
+    Emptied(String),
 }
 
 enum IconState {
     Pending,
     Ready(TextureHandle),
     Missing,
+}
+
+/// The one modal at a time.
+pub enum Dialog {
+    /// Uninstall this program (by id)?
+    Confirm(String),
+    /// Work in progress that the user waits for.
+    Working(String),
+    AfterUninstall { program: Program, items: Vec<Leftover>, checked: HashSet<String>, still: bool, outcome: String },
+    Force { program: Program, items: Vec<Leftover>, checked: HashSet<String>, warnings: Vec<String>, restore_point: bool },
+    Result { title: String, lines: Vec<String> },
+    /// Remove this Store app (by id)?
+    StoreConfirm { id: String, distros: Vec<String>, understood: bool },
+    /// Empty one held operation (Some) or all of quarantine (None) for good?
+    EmptyConfirm(Option<String>),
+}
+
+impl Dialog {
+    /// The Store removal question, with any Linux systems the package would take with it.
+    pub fn store(p: &Program) -> Dialog {
+        let distros = p.uninstall.as_deref().map(purge_core::store::wsl_distros).unwrap_or_default();
+        Dialog::StoreConfirm { id: p.id.clone(), distros, understood: false }
+    }
 }
 
 pub struct App {
@@ -77,11 +126,16 @@ pub struct App {
     started: std::time::Instant,
     trimmed: bool,
     minimized: bool,
+    elevated: bool,
+    settings: Settings,
 
     programs: Vec<Program>,
     loading: bool,
+    store_loaded: bool,
     icons: HashMap<String, IconState>,
     disk: Option<(u64, u64)>,
+    /// Purge's own icon, for the title bar.
+    logo: TextureHandle,
 
     tab: Tab,
     search: String,
@@ -90,15 +144,33 @@ pub struct App {
     desc: bool,
     collapsed: HashSet<Group>,
     selected: Option<String>,
-    confirm: Option<String>,
+    dialog: Option<Dialog>,
     busy: Option<String>,
     status: String,
+
+    // Leftovers page
+    leftovers: Vec<Leftover>,
+    scanning: bool,
+    scanned: Option<std::time::Instant>,
+    checked: HashSet<String>,
+    clean_after_scan: bool,
+    rating_collapsed: HashSet<Rating>,
+
+    // Startup and History pages
+    startup: Vec<StartupItem>,
+    startup_loading: bool,
+    history: Vec<Entry>,
 }
 
 impl App {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tx, rx) = channel();
         let jobs = spawn_worker(ctx.clone(), tx.clone());
+        let settings = Settings::load();
+        let mut collapsed = HashSet::from([Group::System, Group::BuiltIn]);
+        if !settings.show_system {
+            collapsed.insert(Group::System);
+        }
         let mut app = Self {
             ctx: ctx.clone(),
             tx,
@@ -109,39 +181,128 @@ impl App {
             started: std::time::Instant::now(),
             trimmed: false,
             minimized: false,
+            elevated: purge_core::system::is_elevated(),
             programs: Vec::new(),
             loading: true,
+            store_loaded: false,
             icons: HashMap::new(),
             disk: purge_core::disk::system_drive(),
+            logo: ctx.load_texture("purge-logo", ColorImage::from_rgba_unmultiplied([64, 64], crate::theme::ICON_64), TextureOptions::LINEAR),
             tab: Tab::Programs,
             search: String::new(),
             search_id: egui::Id::unique("search"),
             sort: SortCol::Size,
             desc: true,
-            collapsed: HashSet::from([Group::System]),
+            collapsed,
             selected: None,
-            confirm: None,
+            dialog: None,
             busy: None,
             status: String::new(),
+            leftovers: Vec::new(),
+            scanning: false,
+            scanned: None,
+            checked: HashSet::new(),
+            clean_after_scan: false,
+            rating_collapsed: HashSet::new(),
+            startup: Vec::new(),
+            startup_loading: false,
+            history: Vec::new(),
+            settings,
         };
         app.reload();
+        // Quarantine older than the setting is emptied once, at start, in the background.
+        let keep = app.settings.keep_days;
+        app.spawn(move || {
+            quarantine::expire(keep);
+            Some(Msg::History(quarantine::history()))
+        });
         app
+    }
+
+    /// Runs `work` on a low-priority thread; its message, if any, comes back
+    /// through `receive` and wakes the window.
+    fn spawn(&self, work: impl FnOnce() -> Option<Msg> + Send + 'static) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            low_priority();
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            }
+            if let Some(m) = work() {
+                let _ = tx.send(m);
+            }
+            ctx.request_repaint();
+        });
     }
 
     /// Read the installed programs again, off the UI thread.
     fn reload(&mut self) {
         self.loading = true;
         self.measured.clear();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            low_priority();
-            let _ = tx.send(Msg::Programs(programs::list()));
-            ctx.request_repaint();
+        self.spawn(|| Some(Msg::Programs(programs::list())));
+    }
+
+    fn load_store(&mut self) {
+        self.store_loaded = true;
+        self.spawn(|| Some(Msg::Store(purge_core::store::list())));
+    }
+
+    fn load_startup(&mut self) {
+        self.startup_loading = true;
+        self.spawn(|| Some(Msg::Startup(startup::list())));
+    }
+
+    fn load_history(&self) {
+        self.spawn(|| Some(Msg::History(quarantine::history())));
+    }
+
+    /// Installed programs (not Store apps), as the leftover scans compare against.
+    fn installed(&self) -> Vec<Program> {
+        self.programs.iter().filter(|p| p.kind != Kind::Store).cloned().collect()
+    }
+
+    fn start_scan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let programs = self.installed();
+        let registry = self.settings.scan_registry;
+        self.spawn(move || Some(Msg::Scan(leftovers::scan_all(&programs, registry))));
+    }
+
+    /// One click: scan if needed, then move every Safe item to quarantine.
+    fn clean_all_junk(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        let fresh = self.scanned.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(120)) && !self.scanning;
+        if !fresh {
+            self.clean_after_scan = true;
+            self.dialog = Some(Dialog::Working("Scanning for junk…".into()));
+            self.start_scan();
+            return;
+        }
+        let items: Vec<Leftover> = self.leftovers.iter().filter(|l| l.rating == Rating::Safe).cloned().collect();
+        if items.is_empty() {
+            self.dialog = Some(Dialog::Result { title: "No junk found".into(), lines: vec!["Nothing rated Safe is left to clean.".into()] });
+            return;
+        }
+        self.run_quarantine(Action::Clean, "Junk".into(), items);
+    }
+
+    /// Moves items to quarantine on a worker and shows the outcome.
+    fn run_quarantine(&mut self, action: Action, title: String, items: Vec<Leftover>) {
+        let n = items.len();
+        self.busy = Some(format!("Moving {n} items to quarantine…"));
+        self.dialog = Some(Dialog::Working(format!("Moving {n} items to quarantine…")));
+        self.spawn(move || {
+            let report = quarantine::store(action, &title, &items);
+            Some(Msg::Done { title, report, note: None })
         });
     }
 
-    /// A program that reports no size gets its folder measured, once, when
-    /// its row first shows: no disk walk for rows nobody looks at.
+    /// A program that reports no size gets its folder measured, once.
     fn measure(&mut self, p: &Program) {
         if p.size == 0
             && let Some(loc) = &p.location
@@ -151,9 +312,7 @@ impl App {
         }
     }
 
-    /// Veyron's cap: egui draws on every input event, and some OpenGL drivers
-    /// do not wait for vsync, so a moving mouse could draw hundreds of frames
-    /// a second. Never more than 60; idle, nothing is drawn at all.
+    /// Veyron's cap: never more than 60 frames a second; idle, none at all.
     fn cap_frame_rate(&mut self) {
         const MIN_FRAME: std::time::Duration = std::time::Duration::from_micros(16_667);
         let since = self.last_frame.elapsed();
@@ -167,20 +326,21 @@ impl App {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Programs(list) => {
+                    let store: Vec<Program> = self.programs.drain(..).filter(|p| p.kind == Kind::Store).collect();
                     self.programs = list;
+                    self.programs.extend(store);
                     self.loading = false;
-                    // Programs and games that report no size are measured now, once,
-                    // on the low-priority worker, so sorting by size is right from the
-                    // start (Office and Visual Studio report none). Hidden system
-                    // components wait until their row is shown.
-                    let todo: Vec<Program> = self.programs.iter().filter(|p| p.kind != Kind::System && p.size == 0).cloned().collect();
+                    let todo: Vec<Program> = self.programs.iter().filter(|p| matches!(p.kind, Kind::Program | Kind::Game) && p.size == 0).cloned().collect();
                     for p in &todo {
                         self.measure(p);
                     }
-                    if self.selected.as_ref().is_some_and(|s| !self.programs.iter().any(|p| &p.id == s)) {
-                        self.selected = None;
-                    }
+                    self.drop_stale_selection();
                     self.disk = purge_core::disk::system_drive();
+                }
+                Msg::Store(list) => {
+                    self.programs.retain(|p| p.kind != Kind::Store);
+                    self.programs.extend(list);
+                    self.drop_stale_selection();
                 }
                 Msg::Size(id, size) => {
                     if let Some(p) = self.programs.iter_mut().find(|p| p.id == id) {
@@ -197,17 +357,126 @@ impl App {
                     };
                     self.icons.insert(id, state);
                 }
-                Msg::Uninstalled(name, outcome) => {
+                Msg::Uninstalled { program, outcome, still, items } => {
                     self.busy = None;
-                    self.status = match outcome {
-                        Outcome::Finished(0) => format!("{name}: uninstaller finished"),
-                        Outcome::Finished(code) => format!("{name}: uninstaller exited with code {code}"),
-                        Outcome::Cancelled => format!("{name}: cancelled at the administrator prompt"),
-                        Outcome::Failed(e) => format!("{name}: could not start the uninstaller ({})", e.trim()),
+                    let outcome = match outcome {
+                        Outcome::Finished(0) => "The uninstaller finished.".to_owned(),
+                        Outcome::Finished(code) => format!("The uninstaller finished with code {code}."),
+                        Outcome::Cancelled => "Cancelled at the administrator prompt.".to_owned(),
+                        Outcome::Failed(e) => format!("The uninstaller could not start: {}", e.trim()),
                     };
+                    self.status = format!("{}: {}", program.name, outcome.trim_end_matches('.'));
+                    if !still {
+                        quarantine::log(Action::Uninstall, &program.name);
+                    }
+                    let checked = items.iter().filter(|l| l.rating == Rating::Safe).map(Leftover::id).collect();
+                    if still || !items.is_empty() {
+                        self.dialog = Some(Dialog::AfterUninstall { program, items, checked, still, outcome });
+                    } else {
+                        self.dialog = Some(Dialog::Result { title: format!("{} is uninstalled", program.name), lines: vec![outcome, "Nothing was left behind.".into()] });
+                    }
                     self.reload();
+                    self.load_history();
+                }
+                Msg::ForcePlan { program, items, warnings } => {
+                    self.busy = None;
+                    let checked = items.iter().map(Leftover::id).collect();
+                    let restore_point = self.settings.restore_point && self.elevated;
+                    self.dialog = Some(Dialog::Force { program, items, checked, warnings, restore_point });
+                }
+                Msg::Scan(items) => {
+                    self.scanning = false;
+                    self.scanned = Some(std::time::Instant::now());
+                    // Keep what was ticked if it is still there; Safe items start ticked.
+                    let ids: HashSet<String> = items.iter().map(Leftover::id).collect();
+                    let first = self.leftovers.is_empty();
+                    self.checked.retain(|c| ids.contains(c));
+                    if first {
+                        self.checked = items.iter().filter(|l| l.rating == Rating::Safe).map(Leftover::id).collect();
+                    }
+                    self.leftovers = items;
+                    if self.clean_after_scan {
+                        self.clean_after_scan = false;
+                        self.dialog = None;
+                        self.clean_all_junk();
+                    } else if matches!(self.dialog, Some(Dialog::Working(_))) {
+                        self.dialog = None;
+                    }
+                }
+                Msg::Done { title, report, note } => {
+                    self.busy = None;
+                    let mut lines = vec![format!("{} items moved to quarantine, {}.", report.done, crate::widgets::fmt_bytes(report.bytes))];
+                    if report.done > 0 {
+                        lines.push("Undo it any time from History.".into());
+                    }
+                    if let Some(n) = note {
+                        lines.push(n);
+                    }
+                    for (what, why) in report.failed.iter().take(8) {
+                        lines.push(format!("Not moved: {what} ({why})"));
+                    }
+                    if report.failed.len() > 8 {
+                        lines.push(format!("…and {} more not moved.", report.failed.len() - 8));
+                    }
+                    if !self.elevated && report.failed.iter().any(|(_, w)| w.contains("administrator")) {
+                        lines.push("Restart Purge as administrator to remove machine-wide items.".into());
+                    }
+                    self.status = format!("{title}: {} items to quarantine", report.done);
+                    self.dialog = Some(Dialog::Result { title: if report.done > 0 { format!("{title} removed") } else { "Nothing was removed".into() }, lines });
+                    self.reload();
+                    self.load_history();
+                    if self.scanned.is_some() {
+                        self.start_scan();
+                    }
+                    if !self.startup.is_empty() {
+                        self.load_startup();
+                    }
+                    self.disk = purge_core::disk::system_drive();
+                }
+                Msg::Restored { title, report } => {
+                    self.busy = None;
+                    let mut lines = vec![format!("{} items put back.", report.done)];
+                    for (what, why) in report.failed.iter().take(8) {
+                        lines.push(format!("Not restored: {what} ({why})"));
+                    }
+                    self.dialog = Some(Dialog::Result { title: format!("{title} restored"), lines });
+                    self.reload();
+                    self.load_history();
+                }
+                Msg::StoreRemoved { name, result } => {
+                    self.busy = None;
+                    match result {
+                        Ok(()) => {
+                            quarantine::log(Action::StoreRemove, &name);
+                            self.status = format!("{name} removed");
+                    if matches!(self.dialog, Some(Dialog::Working(_))) {
+                        self.dialog = None;
+                    }
+                            self.load_history();
+                        }
+                        Err(e) => {
+                            self.dialog = Some(Dialog::Result { title: format!("{name} was not removed"), lines: vec![e, store_hint(self.elevated)] });
+                        }
+                    }
+                    self.load_store();
+                }
+                Msg::History(h) => self.history = h,
+                Msg::Startup(s) => {
+                    self.startup = s;
+                    self.startup_loading = false;
+                }
+                Msg::Emptied(s) => {
+                    self.busy = None;
+                    self.status = s;
+                    self.load_history();
                 }
             }
+        }
+    }
+
+    fn drop_stale_selection(&mut self) {
+        if self.selected.as_ref().is_some_and(|s| !self.programs.iter().any(|p| &p.id == s)) {
+            self.selected = None;
         }
     }
 
@@ -228,20 +497,97 @@ impl App {
         }
     }
 
+    /// Runs the program's own uninstaller, waits for it (and the copies it
+    /// starts), then scans for what it left behind.
     fn start_uninstall(&mut self, id: &str) {
-        let Some(p) = self.programs.iter().find(|p| p.id == id) else { return };
-        let Some((exe, args)) = uninstall::command(p) else {
-            self.status = format!("{}: no uninstaller is registered (Force remove arrives with the leftover scan)", p.name);
+        let Some(p) = self.programs.iter().find(|p| p.id == id).cloned() else { return };
+        if p.kind == Kind::Store {
+            self.dialog = Some(Dialog::store(&p));
+            return;
+        }
+        let Some((exe, args)) = uninstall::command(&p) else {
+            // Nothing to run (no uninstaller, Epic): Force remove is the way.
+            self.start_force(id);
             return;
         };
-        let name = p.name.clone();
-        self.busy = Some(name.clone());
-        self.status = format!("Uninstalling {name}…");
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
+        self.busy = Some(format!("Uninstalling {}…", p.name));
+        self.status = format!("Uninstalling {}…", p.name);
+        self.dialog = Some(Dialog::Working(format!("Waiting for the {} uninstaller…", p.name)));
+        let scan = self.settings.scan_after_uninstall && p.installer != Installer::Steam;
+        self.spawn(move || {
+            let started = purge_core::system::now_filetime();
             let outcome = uninstall::run(&exe, &args);
-            let _ = tx.send(Msg::Uninstalled(name, outcome));
-            ctx.request_repaint();
+            if matches!(outcome, Outcome::Finished(_)) && p.installer != Installer::Steam {
+                uninstall::wait_for_helpers(started, p.location.as_deref());
+            }
+            let now = programs::list();
+            let still = match p.hive {
+                Hive::Launcher | Hive::Store => false,
+                _ => now.iter().any(|q| q.id == p.id),
+            };
+            let items = if scan && !still && !matches!(outcome, Outcome::Cancelled) { leftovers::scan_for(&p, &now) } else { Vec::new() };
+            Some(Msg::Uninstalled { program: p, outcome, still, items })
+        });
+    }
+
+    /// Plans Force remove (what it would take and the warnings) on a worker.
+    fn start_force(&mut self, id: &str) {
+        let Some(p) = self.programs.iter().find(|p| p.id == id).cloned() else { return };
+        if p.kind == Kind::Store {
+            self.dialog = Some(Dialog::store(&p));
+            return;
+        }
+        self.busy = Some(format!("Looking at everything {} has…", p.name));
+        self.dialog = Some(Dialog::Working(format!("Finding everything that belongs to {}…", p.name)));
+        let programs = self.installed();
+        self.spawn(move || {
+            let items = leftovers::scan_for(&p, &programs);
+            let warnings = uninstall::warnings(&p, &programs);
+            Some(Msg::ForcePlan { program: p, items, warnings })
+        });
+    }
+
+    fn run_force(&mut self, program: Program, items: Vec<Leftover>, restore_point: bool) {
+        self.busy = Some(format!("Removing {}…", program.name));
+        self.dialog = Some(Dialog::Working(format!("Removing {}…", program.name)));
+        self.spawn(move || {
+            let (report, note) = uninstall::force_remove(&program, &items, restore_point);
+            Some(Msg::Done { title: program.name.clone(), report, note })
+        });
+    }
+
+    fn remove_store_app(&mut self, id: &str) {
+        let Some(p) = self.programs.iter().find(|p| p.id == id).cloned() else { return };
+        self.busy = Some(format!("Removing {}…", p.name));
+        self.dialog = Some(Dialog::Working(format!("Removing {}…", p.name)));
+        let all = self.elevated;
+        self.spawn(move || {
+            let result = purge_core::store::remove(&p.key, p.uninstall.as_deref(), all);
+            Some(Msg::StoreRemoved { name: p.name, result })
+        });
+    }
+
+    fn restore(&mut self, e: &Entry) {
+        self.busy = Some(format!("Restoring {}…", e.title));
+        self.dialog = Some(Dialog::Working(format!("Putting {} back…", e.title)));
+        let (id, title) = (e.id.clone(), e.title.clone());
+        self.spawn(move || Some(Msg::Restored { report: quarantine::restore(&id), title }));
+    }
+
+    fn empty_quarantine(&mut self, which: Option<String>) {
+        self.busy = Some("Emptying quarantine…".into());
+        self.spawn(move || {
+            let before = quarantine::held_bytes();
+            match which {
+                Some(id) => quarantine::empty(&id),
+                None => {
+                    for e in quarantine::history().iter().filter(|e| e.state == quarantine::State::Held) {
+                        quarantine::empty(&e.id);
+                    }
+                }
+            }
+            let freed = before.saturating_sub(quarantine::held_bytes());
+            Some(Msg::Emptied(format!("Quarantine emptied: {} freed", crate::widgets::fmt_bytes(freed))))
         });
     }
 
@@ -250,14 +596,16 @@ impl App {
         let q = self.search.trim().to_lowercase();
         let groups: &[Group] = match self.tab {
             Tab::Games => &[Group::Games],
-            _ => &[Group::Programs, Group::Games, Group::System],
+            Tab::Store => &[Group::Store, Group::BuiltIn],
+            _ if self.settings.show_system => &[Group::Programs, Group::Games, Group::System],
+            _ => &[Group::Programs, Group::Games],
         };
         let mut rows = Vec::new();
         for &g in groups {
             let mut items: Vec<usize> = (0..self.programs.len())
                 .filter(|&i| {
                     let p = &self.programs[i];
-                    Group::of(p.kind) == g
+                    Group::of(p) == g
                         && (q.is_empty()
                             || p.name.to_lowercase().contains(&q)
                             || p.publisher.to_lowercase().contains(&q)
@@ -285,6 +633,22 @@ impl App {
             }
         }
         rows
+    }
+
+    fn restart_as_admin(&mut self) {
+        if purge_core::system::relaunch_elevated() {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else {
+            self.status = "Restart as administrator was cancelled".into();
+        }
+    }
+}
+
+fn store_hint(elevated: bool) -> String {
+    if elevated {
+        "Some apps are part of Windows and refuse removal even for administrators.".into()
+    } else {
+        "Restart Purge as administrator to remove apps for every user; some built-in apps need it.".into()
     }
 }
 
@@ -337,8 +701,8 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.cap_frame_rate();
         self.receive();
-        // Give one-time start-up memory (fonts, the registry read, the first
-        // icons) back to Windows once the list is up, and again on minimize.
+        // Give one-time start-up memory back to Windows once the list is up,
+        // and again on minimize.
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if (!self.trimmed && !self.loading && self.started.elapsed() > std::time::Duration::from_secs(3)) || (minimized && !self.minimized) {
             trim_own_memory();
@@ -347,6 +711,13 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.minimized = minimized;
+        // Store apps load once the desktop programs are in, not at start.
+        if !self.store_loaded && !self.loading {
+            self.load_store();
+        }
+        if self.tab == Tab::Startup && self.startup.is_empty() && !self.startup_loading {
+            self.load_startup();
+        }
         self.shortcuts(&ctx);
         let bg = egui::Frame::new().fill(WINDOW);
 
@@ -361,7 +732,7 @@ impl eframe::App for App {
             .show(ui, |ui| self.status_bar(ui));
 
         match self.tab {
-            Tab::Programs | Tab::Games => {
+            Tab::Programs | Tab::Games | Tab::Store => {
                 egui::Panel::top("summary")
                     .exact_size(108.0)
                     .frame(bg.inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 8 }))
@@ -378,13 +749,16 @@ impl eframe::App for App {
                     .frame(bg.inner_margin(egui::Margin { left: 16, right: 8, top: 0, bottom: 0 }))
                     .show(ui, |ui| self.table(ui));
             }
-            _ => {
-                egui::CentralPanel::default()
-                    .frame(bg.inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 0 }))
-                    .show(ui, |ui| self.coming_soon(ui));
+            tab => {
+                egui::CentralPanel::default().frame(bg.inner_margin(egui::Margin { left: 16, right: 16, top: 0, bottom: 0 })).show(ui, |ui| match tab {
+                    Tab::Leftovers => self.leftovers_page(ui),
+                    Tab::Startup => self.startup_page(ui),
+                    Tab::History => self.history_page(ui),
+                    _ => self.settings_page(ui),
+                });
             }
         }
-        self.confirm_dialog(&ctx);
+        self.dialogs(&ctx);
         chrome::resize_edges(&ctx);
     }
 }

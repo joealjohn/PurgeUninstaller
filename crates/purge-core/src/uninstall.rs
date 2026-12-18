@@ -6,7 +6,9 @@ use windows::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELL
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
-use crate::programs::{Installer, Program, command_exe};
+use crate::leftovers::{Leftover, What};
+use crate::programs::{Installer, Kind, Program, command_exe};
+use crate::quarantine::Report;
 use crate::wide;
 
 /// (executable, arguments) that remove `p`, or `None` when it registers no uninstaller.
@@ -71,6 +73,81 @@ pub fn run(exe: &str, args: &str) -> Outcome {
     Outcome::Finished(code)
 }
 
+
+/// Many uninstallers (Inno Setup, NSIS) copy themselves to %TEMP%, start the
+/// copy and exit at once. After the one Purge started exits, wait while any
+/// process started since then runs from %TEMP% or from the program's folder
+/// (at most 30 minutes), so the leftover scan does not run too early.
+pub fn wait_for_helpers(started: u64, folder: Option<&str>) {
+    let temp = std::env::temp_dir().to_string_lossy().to_lowercase();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30 * 60);
+    // Give a just-started copy a moment to appear.
+    std::thread::sleep(std::time::Duration::from_millis(800));
+    while std::time::Instant::now() < deadline {
+        let busy = crate::system::processes().iter().any(|p| {
+            p.created >= started
+                && (crate::system::inside(&p.path, &temp) || folder.is_some_and(|f| crate::system::inside(&p.path, f)) || {
+                    let n = p.path.rsplit('\\').next().unwrap_or("").to_lowercase();
+                    n.starts_with("au_") || n.starts_with("un_a") || n.starts_with("unins") || n == "msiexec.exe"
+                })
+        });
+        if !busy {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
+}
+
+/// What the user should know before removing `p` by force.
+pub fn warnings(p: &Program, programs: &[Program]) -> Vec<String> {
+    let n = p.name.to_lowercase();
+    let mut out = Vec::new();
+    if n.contains("edge") && n.contains("microsoft") && !n.contains("webview") && !n.contains("update") {
+        out.push("Microsoft Edge WebView2 Runtime stays installed: Widgets, Teams, Outlook and many other apps draw their windows with it.".into());
+        if programs.iter().any(|q| q.name.to_lowercase().contains("edge update")) {
+            out.push("Microsoft Edge Update stays too, because WebView2 updates through it. Windows Update may offer Edge again later.".into());
+        }
+    }
+    if n.contains("webview2") {
+        out.push("Widgets, Teams, Outlook, Clipchamp and many other apps need WebView2 and will stop working without it.".into());
+    }
+    if p.kind == Kind::System {
+        out.push("Windows hides this entry: it is usually part of another program or a runtime other programs need.".into());
+    }
+    if ["runtime", "redistributable", "visual c++", ".net", "directx", "vc_redist", "framework"].iter().any(|w| n.contains(w)) {
+        out.push("This looks like a runtime. Programs built on it will not start until it is installed again.".into());
+    }
+    if let Some(loc) = &p.location {
+        let running = crate::system::processes().iter().filter(|q| crate::system::inside(&q.path, loc)).count();
+        if running > 0 {
+            out.push(format!("{running} running process{} from its folder will be closed.", if running == 1 { "" } else { "es" }));
+        }
+    }
+    out
+}
+
+/// Force remove: optional restore point, close what runs from its folder,
+/// then move every chosen item into quarantine. Blocks; call off the UI thread.
+pub fn force_remove(p: &Program, items: &[Leftover], restore_point: bool) -> (Report, Option<String>) {
+    let note = if restore_point {
+        match crate::system::restore_point(&format!("Purge: before removing {}", p.name)) {
+            Ok(()) => Some("Restore point created.".to_owned()),
+            Err(e) => Some(format!("No restore point: {e}.")),
+        }
+    } else {
+        None
+    };
+    for item in items.iter().filter(|i| i.what == What::Folder) {
+        crate::system::kill_inside(&item.path);
+    }
+    if let Some(loc) = &p.location {
+        crate::system::kill_inside(loc);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let report = crate::quarantine::store(crate::quarantine::Action::ForceRemove, &p.name, items);
+    (report, note)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +169,8 @@ mod tests {
             icon: None,
             installer,
             kind: Kind::Program,
+            extra_files: Vec::new(),
+            builtin: false,
         }
     }
 

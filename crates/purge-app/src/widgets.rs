@@ -1,6 +1,6 @@
-//! Small drawn pieces (from Veyron): formatting, glyphs, the logo.
+//! Small drawn pieces (from Veyron): formatting and glyphs.
 
-use eframe::egui::{self, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
+use eframe::egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::theme;
 
@@ -92,26 +92,53 @@ pub fn badge(p: &Painter, left: Pos2, n: usize) -> f32 {
     r.right()
 }
 
-/// Purge's mark (theme::LOGO_*) drawn as shapes into `r`.
-pub fn logo(p: &Painter, r: Rect) {
-    let k = r.width() / 256.0;
-    let at = |q: [f32; 2]| pos2(r.left() + q[0] * k, r.top() + q[1] * k);
-    let tile = Rect::from_min_max(at([16.0, 16.0]), at([240.0, 240.0]));
-    p.rect_filled(tile, egui::CornerRadius::same((56.0 * k).round() as u8), theme::LOGO_TILE);
-    let w = theme::LOGO_STROKE * k;
-    let place = |q: [f32; 2]| at(theme::logo_pt(q));
-    // The P as one rounded stroke: stem up, across, round the bowl, back to the stem.
-    let center = place(theme::LOGO_BOWL_CENTER);
-    let radius = theme::LOGO_BOWL_R * theme::LOGO_SCALE * k;
-    let mut pts = vec![place(theme::LOGO_STEM[0]), place(theme::LOGO_STEM[1]), place(theme::LOGO_BOWL_TOP[1])];
-    for i in 1..=16 {
-        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / 16.0;
-        pts.push(center + vec2(a.cos(), a.sin()) * radius);
+
+/// A checkbox drawn into `r` (about 16 px): on, off, or partly on.
+pub fn checkbox(p: &Painter, c: Pos2, on: bool, partial: bool, hovered: bool) {
+    let r = Rect::from_center_size(c, vec2(16.0, 16.0));
+    if on || partial {
+        p.rect_filled(r, CornerRadius::same(4), if hovered { Color32::from_rgb(0x6c, 0xcd, 0xff) } else { theme::ACCENT });
+        let ink = Color32::from_rgb(0x0b, 0x1a, 0x24);
+        if on {
+            p.add(Shape::line(vec![c + vec2(-4.0, 0.0), c + vec2(-1.0, 3.0), c + vec2(4.5, -3.5)], Stroke::new(1.8, ink)));
+        } else {
+            p.line_segment([c + vec2(-4.0, 0.0), c + vec2(4.0, 0.0)], Stroke::new(1.8, ink));
+        }
+    } else {
+        p.rect_filled(r, CornerRadius::same(4), if hovered { theme::HOVER_STRONG } else { theme::CONTROL });
+        p.rect_stroke(r, CornerRadius::same(4), Stroke::new(1.0, theme::alpha(theme::INK2, 0.6)), StrokeKind::Inside);
     }
-    pts.push(place(theme::LOGO_BOWL_BOTTOM[0]));
-    p.add(Shape::line(pts.clone(), Stroke::new(w, theme::INK)));
-    for q in [pts[0], pts[1], *pts.last().unwrap_or(&pts[0])] {
-        p.circle_filled(q, w / 2.0, theme::INK);
+}
+
+/// A Fluent toggle switch centred at `c` (40 x 20).
+pub fn switch(p: &Painter, c: Pos2, on: bool, hovered: bool, enabled: bool) {
+    let r = Rect::from_center_size(c, vec2(40.0, 20.0));
+    let knob_x = if on { r.right() - 10.0 } else { r.left() + 10.0 };
+    if on {
+        let fill = if !enabled { theme::INK3 } else if hovered { Color32::from_rgb(0x6c, 0xcd, 0xff) } else { theme::ACCENT };
+        p.rect_filled(r, CornerRadius::same(10), fill);
+        p.circle_filled(pos2(knob_x, c.y), if hovered { 7.0 } else { 6.0 }, Color32::from_rgb(0x0b, 0x1a, 0x24));
+    } else {
+        p.rect_filled(r, CornerRadius::same(10), if hovered { theme::HOVER_STRONG } else { theme::CONTROL });
+        p.rect_stroke(r, CornerRadius::same(10), Stroke::new(1.0, theme::alpha(theme::INK2, if enabled { 0.7 } else { 0.35 })), StrokeKind::Inside);
+        p.circle_filled(pos2(knob_x, c.y), if hovered { 6.0 } else { 5.0 }, if enabled { theme::INK2 } else { theme::INK3 });
     }
-    p.circle_filled(place(theme::LOGO_DOT), theme::LOGO_DOT_R * theme::LOGO_SCALE * k, theme::ACCENT);
+}
+
+/// A rating or state tag: coloured text on a faint fill.
+pub fn tag(p: &Painter, right_or_left: Pos2, text: &str, color: Color32, align_right: bool) -> Rect {
+    let galley = p.layout_no_wrap(text.to_owned(), theme::text(11.5), color);
+    let w = galley.size().x + 14.0;
+    let left = if align_right { right_or_left.x - w } else { right_or_left.x };
+    let r = Rect::from_min_size(pos2(left, right_or_left.y - 10.0), vec2(w, 20.0));
+    p.rect_filled(r, CornerRadius::same(10), theme::alpha(color, 0.14));
+    p.galley(pos2(r.center().x - galley.size().x / 2.0, r.center().y - galley.size().y / 2.0), galley, color);
+    r
+}
+
+/// One line of text cut with an ellipsis to fit `width`.
+pub fn truncate(p: &Painter, text: &str, size: f32, color: Color32, width: f32) -> std::sync::Arc<eframe::egui::Galley> {
+    let mut job = eframe::egui::text::LayoutJob::simple_singleline(text.to_owned(), crate::theme::text(size), color);
+    job.wrap = eframe::egui::text::TextWrapping::truncate_at_width(width.max(10.0));
+    p.layout_job(job)
 }

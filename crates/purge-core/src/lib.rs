@@ -1,10 +1,17 @@
-//! Purge's system side: what is installed, how to remove it, and (next)
-//! what removed programs left behind. No UI code lives here.
+//! Purge's system side: what is installed, how to remove it, and what
+//! removed programs left behind. No UI code lives here.
 
 pub mod disk;
+pub mod games;
 pub mod icon;
+pub mod leftovers;
 pub mod programs;
-mod reg;
+pub mod quarantine;
+pub mod reg;
+pub mod shell;
+pub mod startup;
+pub mod store;
+pub mod system;
 pub mod uninstall;
 
 pub(crate) fn wide(s: &str) -> Vec<u16> {

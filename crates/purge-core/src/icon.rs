@@ -24,6 +24,10 @@ pub fn extract(path: &str, index: i32, size: i32) -> Option<IconImage> {
     if path.is_empty() || !std::path::Path::new(path).exists() {
         return None;
     }
+    let lower = path.to_lowercase();
+    if lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        return decode(path, size as u32);
+    }
     let w = wide(path);
     if w.len() <= 260 {
         let mut name = [0u16; 260];
@@ -117,5 +121,29 @@ unsafe fn read_bitmaps(color: HBITMAP, mask: HBITMAP) -> Option<IconImage> {
             p.swap(0, 2);
         }
         Some(IconImage { width: w as u32, height: h as u32, rgba: px })
+    }
+}
+
+/// A PNG or JPEG (Store app logos) decoded and scaled by Windows Imaging
+/// Component to `size` pixels square, as straight RGBA.
+pub fn decode(path: &str, size: u32) -> Option<IconImage> {
+    use windows::Win32::Foundation::GENERIC_READ;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    unsafe {
+        let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let w = wide(path);
+        let decoder = factory.CreateDecoderFromFilename(PCWSTR(w.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let conv = factory.CreateFormatConverter().ok()?;
+        conv.Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        let scaler = factory.CreateBitmapScaler().ok()?;
+        scaler.Initialize(&conv, size, size, WICBitmapInterpolationModeFant).ok()?;
+        let mut rgba = vec![0u8; (size * size * 4) as usize];
+        scaler.CopyPixels(std::ptr::null(), size * 4, &mut rgba).ok()?;
+        Some(IconImage { width: size, height: size, rgba })
     }
 }

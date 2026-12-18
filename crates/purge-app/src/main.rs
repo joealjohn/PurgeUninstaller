@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod settings;
 mod theme;
 mod widgets;
 
@@ -14,7 +15,7 @@ fn main() {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Purge")
-        .with_icon(std::sync::Arc::new(egui::IconData { rgba: theme::logo_rgba(64), width: 64, height: 64 }))
+        .with_icon(std::sync::Arc::new(egui::IconData { rgba: theme::ICON_64.to_vec(), width: 64, height: 64 }))
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([900.0, 560.0])
         // Our own title bar, as Veyron draws its own.

@@ -1,7 +1,7 @@
 //! Installed programs, read from the three Uninstall keys Windows' own
 //! "Installed apps" page uses: 64-bit and 32-bit machine-wide, and per-user.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use windows::Win32::Foundation::FILETIME;
@@ -16,6 +16,10 @@ pub enum Hive {
     Machine64,
     Machine32,
     User,
+    /// Found in a game launcher's own records, not in the Uninstall keys.
+    Launcher,
+    /// A Microsoft Store (MSIX/AppX) package.
+    Store,
 }
 
 impl Hive {
@@ -24,6 +28,8 @@ impl Hive {
             Hive::Machine64 => "64-bit",
             Hive::Machine32 => "32-bit",
             Hive::User => "This user",
+            Hive::Launcher => "Launcher",
+            Hive::Store => "Store",
         }
     }
 }
@@ -34,12 +40,19 @@ pub enum Kind {
     Game,
     /// Hidden by Windows (`SystemComponent`): runtimes, drivers, parts of suites.
     System,
+    /// Microsoft Store and built-in Windows apps.
+    Store,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Installer {
     Msi,
     Steam,
+    /// Epic Games: the launcher has no uninstall command; Purge removes the
+    /// game folder and the launcher's manifest, into quarantine.
+    Epic,
+    /// A Store package, removed through Windows' PackageManager.
+    Store,
     Exe,
     None,
 }
@@ -49,6 +62,8 @@ impl Installer {
         match self {
             Installer::Msi => "Windows Installer (MSI)",
             Installer::Steam => "Steam",
+            Installer::Epic => "Epic Games (Purge removes it)",
+            Installer::Store => "Windows app package",
             Installer::Exe => "Program's own uninstaller",
             Installer::None => "No uninstaller registered",
         }
@@ -75,6 +90,23 @@ pub struct Program {
     pub icon: Option<(String, i32)>,
     pub installer: Installer,
     pub kind: Kind,
+    /// Files that belong to the program outside its folder (an Epic manifest).
+    pub extra_files: Vec<String>,
+    /// A Store app that ships with Windows.
+    pub builtin: bool,
+}
+
+impl Program {
+    /// The full registry path of its Uninstall entry, in Purge's `HKCU\…` form.
+    pub fn reg_path(&self) -> Option<String> {
+        let base = match self.hive {
+            Hive::Machine64 => r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            Hive::Machine32 => r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            Hive::User => r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            Hive::Launcher | Hive::Store => return None,
+        };
+        Some(format!("{base}\\{}", self.key))
+    }
 }
 
 fn roots() -> [(HKEY, u32, Hive); 3] {
@@ -89,22 +121,31 @@ fn roots() -> [(HKEY, u32, Hive); 3] {
 pub fn list() -> Vec<Program> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let apps = app_paths();
     for (root, view, hive) in roots() {
         let access = windows::Win32::System::Registry::REG_SAM_FLAGS(KEY_READ.0 | view);
         let Some(base) = reg::open(root, UNINSTALL, access) else { continue };
         for (name, written) in base.subkeys() {
             let Some(k) = base.open(&name, access) else { continue };
-            if let Some(p) = read(&k, &name, hive, written)
+            if let Some(p) = read(&k, &name, hive, written, &apps)
                 && seen.insert((p.name.to_lowercase(), p.version.clone()))
             {
                 out.push(p);
             }
         }
     }
+    // Games the launchers know about that have no Uninstall entry.
+    let keys: HashSet<String> = out.iter().map(|p| p.key.to_lowercase()).collect();
+    let names: HashSet<String> = out.iter().map(|p| p.name.to_lowercase()).collect();
+    for g in crate::games::steam_extra(&keys).into_iter().chain(crate::games::epic_games()) {
+        if !names.contains(&g.name.to_lowercase()) {
+            out.push(g);
+        }
+    }
     out
 }
 
-fn read(k: &reg::Key, key: &str, hive: Hive, written: FILETIME) -> Option<Program> {
+fn read(k: &reg::Key, key: &str, hive: Hive, written: FILETIME, apps: &HashMap<String, String>) -> Option<Program> {
     let name = k.string("DisplayName")?;
     // Windows Update entries and the parts of a suite that point to a parent.
     if k.string("ParentKeyName").is_some() {
@@ -153,6 +194,7 @@ fn read(k: &reg::Key, key: &str, hive: Hive, written: FILETIME) -> Option<Progra
             }
             Some((command_exe(uninstall.as_deref()?)?, 0))
         });
+    let location = location.filter(|l| !l.is_empty()).or_else(|| infer_location(icon.as_ref().map(|(f, _)| f.as_str()), &name, apps));
     let installed = k.string("InstallDate").and_then(|d| parse_date(&d)).or_else(|| filetime_date(written));
     Some(Program {
         id: format!("{}\\{key}", hive.label()),
@@ -163,12 +205,14 @@ fn read(k: &reg::Key, key: &str, hive: Hive, written: FILETIME) -> Option<Progra
         publisher: k.string("Publisher").unwrap_or_default(),
         installed,
         size: k.dword("EstimatedSize").map_or(0, |kb| kb as u64 * 1024),
-        location: location.filter(|l| !l.is_empty()),
+        location,
         uninstall,
         quiet_uninstall,
         icon,
         installer,
         kind,
+        extra_files: Vec::new(),
+        builtin: false,
     })
 }
 
@@ -251,7 +295,11 @@ fn filetime_date(t: FILETIME) -> Option<(u16, u8, u8)> {
         return None;
     }
     // 100 ns ticks since 1601 → days since 1970, then a civil date.
-    let days = (ticks / 10_000_000 / 86_400) as i64 - 134_774;
+    Some(civil((ticks / 10_000_000 / 86_400) as i64 - 134_774))
+}
+
+/// (year, month, day) of a day counted from 1970-01-01.
+pub fn civil(days: i64) -> (u16, u8, u8) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -261,7 +309,44 @@ fn filetime_date(t: FILETIME) -> Option<(u16, u8, u8)> {
     let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
     let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
     let y = (yoe + era * 400 + if m <= 2 { 1 } else { 0 }) as u16;
-    Some((y, m, d))
+    (y, m, d)
+}
+
+
+/// Executables registered under `App Paths`, by lower-case file stem.
+fn app_paths() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for base in [r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths", r"HKCU\Software\Microsoft\Windows\CurrentVersion\App Paths"] {
+        let Some(k) = reg::open_path(base, KEY_READ) else { continue };
+        for (name, _) in k.subkeys() {
+            if let Some(exe) = k.open(&name, KEY_READ).and_then(|s| s.string("")).map(|s| s.trim_matches('"').to_owned())
+                && Path::new(&exe).is_file()
+            {
+                let stem = Path::new(&name).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+                out.insert(stem, exe);
+            }
+        }
+    }
+    out
+}
+
+/// A folder for an entry that records none: its icon's folder when the icon
+/// is the program's own executable, else the folder of an `App Paths`
+/// executable named after one of its words ("chrome" for Google Chrome).
+fn infer_location(icon: Option<&str>, name: &str, apps: &HashMap<String, String>) -> Option<String> {
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase();
+    let usable = |p: &str| {
+        let l = p.to_lowercase();
+        !l.starts_with(&windir) && !l.contains(r"\package cache\") && !l.contains(r"\installer\") && !l.contains(r"\temp\")
+    };
+    if let Some(i) = icon
+        && i.to_lowercase().ends_with(".exe")
+        && usable(i)
+    {
+        return Path::new(i).parent().map(|d| d.to_string_lossy().into_owned());
+    }
+    let words: Vec<String> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 4).map(str::to_lowercase).collect();
+    words.iter().rev().find_map(|w| apps.get(w)).filter(|e| usable(e)).and_then(|e| Path::new(e).parent().map(|d| d.to_string_lossy().into_owned()))
 }
 
 /// Size of a folder, following no links. Used when a program reports none.

@@ -2,7 +2,6 @@
 //! publisher per row, and the size cell shaded by how much room it takes.
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
-use eframe::egui::text::{LayoutJob, TextWrapping};
 
 use super::{App, Group, Row, SortCol};
 use crate::theme;
@@ -24,14 +23,19 @@ fn group_style(g: Group) -> (&'static str, Color32) {
         Group::Programs => ("Programs", theme::GROUP_APPS),
         Group::Games => ("Games", theme::GPU),
         Group::System => ("System components", theme::GROUP_WINDOWS),
+        Group::Store => ("Store apps", theme::MEM),
+        Group::BuiltIn => ("Built into Windows", theme::GROUP_WINDOWS),
     }
 }
 
-fn truncated(p: &egui::Painter, text: &str, size: f32, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
-    let mut job = LayoutJob::simple_singleline(text.to_owned(), theme::text(size), color);
-    job.wrap = TextWrapping::truncate_at_width(width.max(10.0));
-    p.layout_job(job)
+/// The Type column: where the entry lives.
+fn source(p: &purge_core::programs::Program) -> &'static str {
+    match (p.kind, p.builtin) {
+        (purge_core::programs::Kind::Store, true) => "Built-in",
+        _ => p.hive.label(),
+    }
 }
+
 
 impl App {
     pub(super) fn table(&mut self, ui: &mut egui::Ui) {
@@ -65,7 +69,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut toggle = None;
         let mut select = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(&mut ui, ROW_H, rows.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt(self.tab as u8).auto_shrink([false, false]).show_rows(&mut ui, ROW_H, rows.len(), |ui, range| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for row in &rows[range] {
                 match *row {
@@ -95,8 +99,13 @@ impl App {
     fn header(&mut self, ui: &mut egui::Ui) {
         let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
         let p = ui.painter().clone();
-        let rows_total: u64 = self.programs.iter().filter(|p| self.tab != super::Tab::Games || p.kind == purge_core::programs::Kind::Game).map(|p| p.size).sum();
-        let count = self.programs.iter().filter(|p| self.tab != super::Tab::Games || p.kind == purge_core::programs::Kind::Game).count();
+        let on_page = |p: &purge_core::programs::Program| match self.tab {
+            super::Tab::Games => p.kind == purge_core::programs::Kind::Game,
+            super::Tab::Store => p.kind == purge_core::programs::Kind::Store,
+            _ => p.kind != purge_core::programs::Kind::Store,
+        };
+        let rows_total: u64 = self.programs.iter().filter(|p| on_page(p)).map(|p| p.size).sum();
+        let count = self.programs.iter().filter(|p| on_page(p)).count();
 
         let mut clicked = None;
         let mut right = hr.right() - PAD;
@@ -119,7 +128,11 @@ impl App {
             }
             right -= w;
         }
-        let noun = if self.tab == super::Tab::Games { "games" } else { "programs" };
+        let noun = match self.tab {
+            super::Tab::Games => "games",
+            super::Tab::Store => "apps",
+            _ => "programs",
+        };
         p.text(pos2(hr.left() + PAD, hr.top() + 20.0), Align2::LEFT_CENTER, format!("{count} {noun}"), theme::strong(16.0), theme::INK);
         let nr = Rect::from_min_max(pos2(hr.left() + 8.0, hr.top() + 30.0), pos2(hr.left() + 90.0, hr.bottom() - 4.0));
         let resp = ui.interact(nr, egui::Id::unique("col-name"), Sense::click());
@@ -179,7 +192,7 @@ impl App {
         // Fixed columns, right to left.
         let mut right = r.right() - PAD;
         let cells: [(String, Color32); 4] = [
-            (prog.hive.label().to_owned(), theme::INK2),
+            (source(&prog).to_owned(), theme::INK2),
             (fmt_date(prog.installed), theme::INK2),
             (if prog.version.is_empty() { "—".into() } else { prog.version.clone() }, theme::INK2),
             (fmt_bytes(prog.size), theme::INK),
@@ -189,7 +202,7 @@ impl App {
             if *col == SortCol::Size && !selected {
                 p.rect_filled(cell, CornerRadius::ZERO, theme::heat_size(prog.size));
             }
-            let g = truncated(p, &text, 13.0, color, w - 16.0);
+            let g = crate::widgets::truncate(p, &text, 13.0, color, w - 16.0);
             p.galley(pos2(right - 8.0 - g.size().x, r.center().y - g.size().y / 2.0), g, color);
             right -= w;
         }
@@ -204,15 +217,15 @@ impl App {
             None => widgets::generic_exe(p, ir),
         }
         let room = right - (left + 32.0) - 8.0;
-        let name = truncated(p, &prog.name, 14.0, theme::INK, room);
+        let name = crate::widgets::truncate(p, &prog.name, 14.0, theme::INK, room);
         let nw = name.size().x;
         p.galley(pos2(left + 32.0, r.center().y - name.size().y / 2.0), name, theme::INK);
         if !prog.publisher.is_empty() && room - nw > 60.0 {
-            let pubg = truncated(p, &prog.publisher, 12.0, theme::INK3, room - nw - 10.0);
+            let pubg = crate::widgets::truncate(p, &prog.publisher, 12.0, theme::INK3, room - nw - 10.0);
             p.galley(pos2(left + 32.0 + nw + 10.0, r.center().y - pubg.size().y / 2.0 + 1.0), pubg, theme::INK3);
         }
-        if resp.double_clicked() {
-            self.confirm = Some(prog.id.clone());
+        if resp.double_clicked() && self.busy.is_none() {
+            self.dialog = Some(if prog.kind == purge_core::programs::Kind::Store { super::Dialog::store(&prog) } else { super::Dialog::Confirm(prog.id.clone()) });
         }
         resp.clicked() || resp.secondary_clicked()
     }

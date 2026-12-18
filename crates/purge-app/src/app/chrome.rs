@@ -85,8 +85,14 @@ impl App {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(self.search_id));
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) && !self.loading {
-            self.reload();
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+            match self.tab {
+                Tab::Leftovers => self.start_scan(),
+                Tab::Startup => self.load_startup(),
+                Tab::History => self.load_history(),
+                _ if !self.loading => self.reload(),
+                _ => {}
+            }
         }
         if ctx.memory(|m| m.has_focus(self.search_id)) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             self.search.clear();
@@ -106,7 +112,8 @@ impl App {
         }
 
         let p = ui.painter();
-        widgets::logo(p, Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(20.0, 20.0)));
+        let icon = Rect::from_center_size(pos2(rect.left() + 24.0, rect.center().y), vec2(22.0, 22.0));
+        p.image(self.logo.id(), icon, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         p.text(pos2(rect.left() + 42.0, rect.center().y), Align2::LEFT_CENTER, "Purge", theme::text(14.0), theme::INK);
 
         let mut x = rect.right();
@@ -173,9 +180,15 @@ impl App {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                // Arrives with the leftover scan; shown now so the layout is final.
-                accent_button(ui, "Clean all junk", false)
-                    .on_hover_text("Removes every leftover rated Safe in one click, into quarantine you can undo.\nArrives with the leftover scan in the next build.");
+                let label = if self.clean_after_scan { "Scanning…" } else { "Clean all junk" };
+                if accent_button(ui, label, self.busy.is_none() && !self.clean_after_scan)
+                    .on_hover_text(
+                        "Moves everything rated Safe into quarantine in one click: shortcuts and startup entries\nto missing programs, empty leftover folders, dead uninstall entries, old temporary files.\nNothing rated Review is touched. Undo it any time from History.",
+                    )
+                    .clicked()
+                {
+                    self.clean_all_junk();
+                }
             });
         });
     }
@@ -186,7 +199,8 @@ impl App {
         p.rect_filled(rect, theme::RADIUS, theme::LAYER);
         p.rect_stroke(rect, theme::RADIUS, Stroke::new(1.0, theme::STROKE), StrokeKind::Inside);
 
-        let total: u64 = self.programs.iter().map(|p| p.size).sum();
+        let desktop: Vec<_> = self.programs.iter().filter(|p| p.kind != Kind::Store).collect();
+        let total: u64 = desktop.iter().map(|p| p.size).sum();
         let games: Vec<_> = self.programs.iter().filter(|p| p.kind == Kind::Game).collect();
         let game_size: u64 = games.iter().map(|p| p.size).sum();
         let (free, disk_total) = self.disk.unwrap_or((0, 0));
@@ -199,10 +213,20 @@ impl App {
         let (t_big, t_unit) = split(fmt_bytes(total));
         let (g_big, g_unit) = split(fmt_bytes(game_size));
         let (f_big, f_unit) = split(fmt_bytes(free));
+        let found: u64 = self.leftovers.iter().map(|l| l.size).sum();
+        let safe = self.leftovers.iter().filter(|l| l.rating == purge_core::leftovers::Rating::Safe).count();
+        let (l_big, l_unit, l_sub) = if self.scanning {
+            ("…".to_owned(), String::new(), "Scanning…".to_owned())
+        } else if self.scanned.is_some() {
+            let (a, b) = split(fmt_bytes(found));
+            (a, b, format!("{} found · {safe} rated Safe", self.leftovers.len()))
+        } else {
+            ("—".to_owned(), String::new(), "Not scanned yet: open Leftovers".to_owned())
+        };
         let cells = [
-            ("Installed", theme::CPU, t_big, t_unit, format!("{} programs", self.programs.len()), String::new()),
+            ("Installed", theme::CPU, t_big, t_unit, format!("{} programs", desktop.len()), String::new()),
             ("Games", theme::GPU, g_big, g_unit, format!("{} games", games.len()), String::new()),
-            ("Leftovers", theme::IO, "—".into(), String::new(), "Leftover scan arrives in the next build".into(), String::new()),
+            ("Leftovers", theme::IO, l_big, l_unit, l_sub, String::new()),
             (
                 "Disk",
                 theme::NET,
@@ -244,9 +268,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             pill(ui, &format!("v{}", env!("CARGO_PKG_VERSION")), None);
-            pill(ui, &format!("{} programs", self.programs.len()), None);
-            if self.busy.is_some() {
-                pill(ui, &self.status, Some(theme::IO));
+            if self.elevated {
+                pill(ui, "Administrator", Some(theme::ACCENT));
+            }
+            if let Some(b) = self.busy.clone() {
+                pill(ui, &b, Some(theme::IO));
             } else if !self.status.is_empty() {
                 ui.label(egui::RichText::new(&self.status).size(12.0).color(theme::INK2));
             }
@@ -255,24 +281,5 @@ impl App {
                 pill(ui, "F5 refresh", None);
             });
         });
-    }
-
-    pub(super) fn coming_soon(&self, ui: &mut egui::Ui) {
-        let (title, body) = match self.tab {
-            Tab::Store => ("Store apps", "Microsoft Store and built-in Windows apps, removable for every user, Copilot and Xbox included."),
-            Tab::Leftovers => (
-                "Leftovers",
-                "The compare scan: everything installed programs own, against every folder, registry key, service and task on the PC. What nothing owns any more is a leftover, rated Safe or Review with the reason shown.",
-            ),
-            Tab::Startup => ("Startup", "Programs that start with Windows, their services and scheduled tasks."),
-            Tab::History => ("History", "Every uninstall and clean, with one-click undo from quarantine for 30 days."),
-            _ => ("Settings", "Scan depth, quarantine size and protected folders."),
-        };
-        ui.add_space(24.0);
-        ui.label(egui::RichText::new(title).font(theme::strong(20.0)).color(theme::INK));
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(body).size(14.0).color(theme::INK2));
-        ui.add_space(4.0);
-        ui.label(egui::RichText::new("Coming in the next builds.").size(13.0).color(theme::INK3));
     }
 }
