@@ -1,0 +1,11 @@
+[package]
+name = "purge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+purge-core = { path = "../purge-core" }
+windows = { workspace = true }
+# Same UI stack and version as Veyron, so the two apps look and feel alike.
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts"] }
